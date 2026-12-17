@@ -1,0 +1,191 @@
+name: Build package repository
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "packages/**"
+      - "packages.txt"
+      - "ci/**"
+      - ".github/workflows/build.yml"
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: "Space-separated package names; empty rebuilds all packages"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    outputs:
+      build_args: ${{ steps.select.outputs.build_args }}
+      artifact: ${{ steps.upload.outcome }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Select packages
+        id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PACKAGES: ${{ inputs.packages }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          args=""
+
+          valid_pkg_name() {
+            local name="$1"
+            [[ "$name" =~ ^[a-z0-9@_+][a-z0-9@._+-]*$ ]] || return 1
+            [[ "$name" != *..* ]] || return 1
+          }
+
+          case "$EVENT_NAME" in
+            schedule)
+              args="--all"
+              ;;
+            workflow_dispatch)
+              if [[ "$INPUT_PACKAGES" == *$'\n'* ]]; then
+                printf 'error: invalid package input\n' >&2
+                exit 1
+              fi
+              read -r -a requested <<< "$INPUT_PACKAGES" || true
+              if ((${#requested[@]} == 0)); then
+                args="--all"
+              else
+                for req in "${requested[@]}"; do
+                  if ! valid_pkg_name "$req"; then
+                    printf 'error: invalid package name: %s\n' "$req" >&2
+                    exit 1
+                  fi
+                done
+                args="--only ${requested[*]}"
+              fi
+              ;;
+            push)
+              if [[ "$BEFORE" =~ ^0+$ ]] || ! changed="$(git diff --name-only "$BEFORE" "$SHA" 2>/dev/null)"; then
+                args="--all"
+              else
+                all=0
+                names=()
+                while IFS= read -r path; do
+                  [[ -n "$path" ]] || continue
+                  case "$path" in
+                    ci/*|.github/workflows/*|packages.txt)
+                      all=1
+                      ;;
+                    packages/*/*)
+                      pkg="${path#packages/}"
+                      pkg="${pkg%%/*}"
+                      if ! valid_pkg_name "$pkg"; then
+                        printf 'error: invalid package name: %s\n' "$pkg" >&2
+                        exit 1
+                      fi
+                      if awk -v p="$pkg" '{ sub(/#.*/, ""); gsub(/[[:space:]]/, ""); if ($0 == p) found = 1 } END { exit !found }' packages.txt; then
+                        duplicate=0
+                        for existing in "${names[@]}"; do
+                          if [[ "$existing" == "$pkg" ]]; then
+                            duplicate=1
+                            break
+                          fi
+                        done
+                        if ((duplicate == 0)); then
+                          names+=("$pkg")
+                        fi
+                      fi
+                      ;;
+                  esac
+                done <<< "$changed"
+                if ((all)); then
+                  args="--all"
+                elif ((${#names[@]} > 0)); then
+                  args="--only ${names[*]}"
+                fi
+              fi
+              ;;
+          esac
+
+          printf 'build_args=%s\n' "$args" >> "$GITHUB_OUTPUT"
+
+      - name: Restore ccache
+        if: steps.select.outputs.build_args != ''
+        uses: actions/cache@v6
+        with:
+          path: .ccache
+          key: ccache-${{ github.run_id }}
+          restore-keys: |
+            ccache-
+
+      - name: Build packages in Arch Linux container
+        if: steps.select.outputs.build_args != ''
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
+          BUILD_ARGS: ${{ steps.select.outputs.build_args }}
+        run: |
+          mkdir -p .ccache
+          docker run --rm \
+            --volume "$PWD:/work" \
+            --workdir /work \
+            --env GITHUB_REPOSITORY \
+            --env GITHUB_REPOSITORY_OWNER \
+            --env BUILD_ARGS \
+            --env CCACHE_DIR=/work/.ccache \
+            --env CCACHE_MAXSIZE=2G \
+            --env HOST_UID="$(id -u)" \
+            --env HOST_GID="$(id -g)" \
+            archlinux:base-devel \
+            bash -euo pipefail -c '
+              pacman-key --init
+              pacman-key --populate archlinux
+              pacman -Sy --needed --noconfirm archlinux-keyring
+              pacman -Su --needed --noconfirm
+              pacman -S --needed --noconfirm base-devel git sudo ccache
+
+              mkdir -p /etc/makepkg.conf.d
+              printf "BUILDENV=(!distcc color ccache check !sign)\n" > /etc/makepkg.conf.d/ccache.conf
+
+              useradd -m builder
+              echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/builder
+              chown -R builder /work
+
+              read -r -a build_args <<< "$BUILD_ARGS"
+              su builder -c "./ci/build.sh \"\$@\"" -- _ "${build_args[@]}" || status=$?
+              chown -R "$HOST_UID:$HOST_GID" /work
+              exit ${status:-0}
+            '
+
+      - name: Upload Pages artifact
+        if: always() && steps.select.outputs.build_args != '' && hashFiles('build/.build-complete') != ''
+        id: upload
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: repo
+
+  deploy:
+    needs: build
+    if: always() && needs.build.outputs.artifact == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

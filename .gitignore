@@ -1,0 +1,5 @@
+/build/
+/repo/
+/.ccache/
+*.pkg.tar.*
+*.src.tar.*

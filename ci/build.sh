@@ -43,7 +43,7 @@ valid_pkg_name() {
 
 valid_repo_filename() {
   local fname="$1"
-  [[ "$fname" =~ ^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*$ ]] || return 1
+  [[ "$fname" =~ ^[A-Za-z0-9@_+][A-Za-z0-9@._+:-]*$ ]] || return 1
   [[ "$fname" != *..* ]] || return 1
 }
 
@@ -273,6 +273,8 @@ if ((rc == 1)); then
 elif ((rc == 2)); then
   if [[ -e "$DB_PATH" ]]; then
     log "No database at $url, using local $DB_NAME.db.tar.zst"
+  elif [[ $mode == only ]]; then
+    die "repository database not found at $url/x86_64/$DB_NAME.db.tar.zst; run --all first"
   else
     log "No existing database at $url, likely the first run"
   fi
@@ -294,11 +296,14 @@ fi
 
 # The published Pages artifact only contains repo/, so re-fetch the packages
 # already listed in the database before modifying it.
+declare -A existing_filenames=() existing_pkg_of_file=()
 if [[ -e "$DB_PATH" ]]; then
   log "Downloading existing packages"
   load_db_entries_or_die "$DB_PATH"
   while IFS=$'\t' read -r name fname; do
     validate_db_entry "$name" "$fname"
+    existing_filenames["$fname"]=1
+    existing_pkg_of_file["$fname"]="$name"
     if [[ -e "$REPO_DIR/$fname" ]]; then
       continue
     fi
@@ -346,6 +351,7 @@ fi
 
 BUILT=()
 FAILED=()
+SKIPPED=()
 
 for pkg in "${PACKAGES[@]}"; do
   is_selected "$pkg" || continue
@@ -362,7 +368,7 @@ for pkg in "${PACKAGES[@]}"; do
     cp -a -- "$PACKAGES_DIR/$pkg/." "$dir/"
   elif [[ -d "$dir/.git" ]]; then
     log "Updating $pkg from AUR"
-    if ! git -C "$dir" pull --ff-only --quiet; then
+    if ! git -C "$dir" checkout --quiet -- . || ! git -C "$dir" pull --ff-only --quiet; then
       log "Failed to update $pkg"
       FAILED+=("$pkg")
       continue
@@ -421,6 +427,23 @@ for pkg in "${PACKAGES[@]}"; do
     continue
   fi
 
+  if [[ $mode == all ]]; then
+    unchanged=1
+    for f in "${files[@]}"; do
+      if [[ -z "${existing_filenames[$(basename -- "$f")]:-}" ]]; then
+        unchanged=0
+        break
+      fi
+    done
+    if ((unchanged)); then
+      log "$pkg unchanged, skipping publish"
+      for f in "${files[@]}"; do
+        SKIPPED+=("$(basename -- "$f")")
+      done
+      continue
+    fi
+  fi
+
   for f in "${files[@]}"; do
     cp -- "$f" "$REPO_DIR/"
     BUILT+=("$REPO_DIR/$(basename -- "$f")")
@@ -473,6 +496,12 @@ if [[ $mode == all && -e "$DB_PATH" ]]; then
     # A local PKGBUILD may produce a pkgname different from its directory name.
     for f in "${BUILT[@]}"; do
       pkgname="${pkg_of_file[$(basename -- "$f")]:-}"
+      if [[ -n "$pkgname" ]]; then
+        tracked["$pkgname"]=1
+      fi
+    done
+    for f in "${SKIPPED[@]}"; do
+      pkgname="${existing_pkg_of_file[$f]:-}"
       if [[ -n "$pkgname" ]]; then
         tracked["$pkgname"]=1
       fi

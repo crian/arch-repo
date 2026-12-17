@@ -156,7 +156,7 @@ jobs:
               pacman -S --needed --noconfirm base-devel git sudo ccache
 
               mkdir -p /etc/makepkg.conf.d
-              printf "BUILDENV=(!distcc color ccache check !sign)\n" > /etc/makepkg.conf.d/ccache.conf
+              printf "BUILDENV=(!distcc color ccache check !sign)\nOPTIONS+=(!debug)\n" > /etc/makepkg.conf.d/ccache.conf
 
               useradd -m builder
               echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/builder

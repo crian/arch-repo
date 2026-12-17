@@ -2,3 +2,4 @@
 # A local PKGBUILD in packages/<name>/ takes precedence over the AUR.
 xdg-desktop-portal-umbriel-git
 umbriel-git
+cliamp
